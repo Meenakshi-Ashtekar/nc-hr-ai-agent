@@ -1,7 +1,7 @@
 import os
 import docx
 import requests
-import gradio as gr
+import streamlit as st
 from bs4 import BeautifulSoup
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.documents import Document
@@ -13,22 +13,31 @@ from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
+st.set_page_config(page_title="NC HR Leave Assistant", page_icon="🌲")
+st.title("North Carolina HR Leave Assistant 🌲")
+st.caption(
+    "Ask questions about State of North Carolina Leave policies, Holiday Pay, STD/LTD, or FMLA eligibility."
+)
+
+# Load API key from Streamlit Secrets (or environment variable fallback)
+GOOGLE_API_KEY = st.secrets.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 if not GOOGLE_API_KEY:
-    raise ValueError("Missing GOOGLE_API_KEY environment variable.")
+    st.error("Missing GOOGLE_API_KEY. Add it in Streamlit App Settings → Secrets.")
+    st.stop()
 
 DATA_DIR = "data"
 
 
-def load_documents(data_dir: str):
+@st.cache_resource(show_spinner="Loading NC HR policy documents...")
+def build_rag_pipeline():
     docs = []
-    if not os.path.isdir(data_dir):
+    if not os.path.isdir(DATA_DIR):
         raise FileNotFoundError(
-            f"Create a '{data_dir}/' folder and add your HR policy PDF/DOCX files."
+            f"Missing '{DATA_DIR}/' folder containing your HR policy PDF/DOCX files."
         )
 
-    for filename in os.listdir(data_dir):
-        path = os.path.join(data_dir, filename)
+    for filename in os.listdir(DATA_DIR):
+        path = os.path.join(DATA_DIR, filename)
         if filename.lower().endswith(".pdf"):
             docs.extend(PyPDFLoader(path).load())
         elif filename.lower().endswith(".docx"):
@@ -52,25 +61,21 @@ def load_documents(data_dir: str):
                     metadata={"source": url, "type": "web_scraped"},
                 )
             )
-            print(f"Loaded website: {url}")
-    except Exception as e:
-        print(f"Warning: could not scrape {url}: {e}")
+    except Exception:
+        pass
 
     if not docs:
         raise FileNotFoundError("No .pdf, .docx, or web content found.")
-    return docs
 
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
+    chunks = splitter.split_documents(docs)
 
-docs = load_documents(DATA_DIR)
-splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
-chunks = splitter.split_documents(docs)
+    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+    vector_db = Chroma.from_documents(documents=chunks, embedding=embeddings)
+    retriever = vector_db.as_retriever(search_kwargs={"k": 10})
 
-embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-vector_db = Chroma.from_documents(documents=chunks, embedding=embeddings)
-retriever = vector_db.as_retriever(search_kwargs={"k": 10})
-
-qa_prompt = PromptTemplate(
-    template="""You are an expert HR assistant representing the State of North Carolina.
+    qa_prompt = PromptTemplate(
+        template="""You are an expert HR assistant representing the State of North Carolina.
 Answer the question below based ONLY on the provided context. If the answer cannot be found in the context, say "I cannot find the answer in the provided policy documents." Do not make up an answer.
 
 Context:
@@ -79,11 +84,11 @@ Context:
 Question: {question}
 
 Helpful and Accurate Answer:""",
-    input_variables=["context", "question"],
-)
+        input_variables=["context", "question"],
+    )
 
-condense_prompt = PromptTemplate(
-    template="""Given the chat history and a follow-up question, rewrite the follow-up question as a clear, standalone search query. Expand abbreviations like PPL, FMLA, STD, or LTD if needed. Do NOT answer the question—only return the rewritten query.
+    condense_prompt = PromptTemplate(
+        template="""Given the chat history and a follow-up question, rewrite the follow-up question as a clear, standalone search query. Expand abbreviations like PPL, FMLA, STD, or LTD if needed. Do NOT answer the question—only return the rewritten query.
 
 Chat History:
 {chat_history}
@@ -91,61 +96,58 @@ Chat History:
 Follow-up Question: {question}
 
 Standalone Search Query:""",
-    input_variables=["chat_history", "question"],
-)
+        input_variables=["chat_history", "question"],
+    )
 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-    google_api_key=GOOGLE_API_KEY,
-)
+    llm = ChatGoogleGenerativeAI(
+        model="gemini-3.5-flash-lite",
+        google_api_key=GOOGLE_API_KEY,
+    )
 
+    def format_docs(d_list):
+        return "\n\n".join(doc.page_content for doc in d_list)
 
-def format_docs(d_list):
-    return "\n\n".join(doc.page_content for doc in d_list)
-
-
-condense_chain = condense_prompt | llm | StrOutputParser()
-
-rag_chain = (
-    {"context": retriever | format_docs, "question": RunnablePassthrough()}
-    | qa_prompt
-    | llm
-    | StrOutputParser()
-)
+    condense_chain = condense_prompt | llm | StrOutputParser()
+    rag_chain = (
+        {"context": retriever | format_docs, "question": RunnablePassthrough()}
+        | qa_prompt
+        | llm
+        | StrOutputParser()
+    )
+    return condense_chain, rag_chain
 
 
-def chat_with_hr_bot(message, history):
-    try:
-        if history:
-            formatted_history = "\n".join(
-                f"User: {turn[0]}\nAssistant: {turn[1]}"
-                for turn in history[-4:]
-                if isinstance(turn, (list, tuple)) and len(turn) == 2
-            )
-            standalone_query = condense_chain.invoke(
-                {
-                    "chat_history": formatted_history,
-                    "question": message,
-                }
-            ).strip()
-        else:
-            standalone_query = message
+condense_chain, rag_chain = build_rag_pipeline()
 
-        return rag_chain.invoke(standalone_query)
-    except Exception as e:
-        return f"Error querying knowledge base: {e}"
+if "messages" not in st.session_state:
+    st.session_state.messages = []
 
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
 
-demo = gr.ChatInterface(
-    fn=chat_with_hr_bot,
-    title="North Carolina HR Leave Assistant 🌲",
-    description="Ask questions about State of North Carolina Leave policies, Holiday Pay, STD/LTD, or FMLA eligibility.",
-    examples=[
-        "What are the eligibility requirements for the Family and Medical Leave Policy?",
-        "How many hours of service do I need to qualify for FMLA?",
-        "How does Holiday Premium Pay work?",
-    ],
-)
+if prompt := st.chat_input("Ask about NC Leave policies, PPL, FMLA, or Holiday Pay..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
 
-if __name__ == "__main__":
-    demo.launch()
+    with st.chat_message("assistant"):
+        try:
+            history_pairs = st.session_state.messages[:-1][-8:]
+            if history_pairs:
+                formatted_history = "\n".join(
+                    f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+                    for m in history_pairs
+                )
+                standalone_query = condense_chain.invoke(
+                    {"chat_history": formatted_history, "question": prompt}
+                ).strip()
+            else:
+                standalone_query = prompt
+
+            answer = rag_chain.invoke(standalone_query)
+        except Exception as e:
+            answer = f"Error querying knowledge base: {e}"
+
+        st.markdown(answer)
+        st.session_state.messages.append({"role": "assistant", "content": answer})
