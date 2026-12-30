@@ -19,13 +19,28 @@ st.caption(
     "Ask questions about State of North Carolina Leave policies, Holiday Pay, STD/LTD, or FMLA eligibility."
 )
 
-# Load API key from Streamlit Secrets (or environment variable fallback)
 GOOGLE_API_KEY = st.secrets.get("GOOGLE_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 if not GOOGLE_API_KEY:
     st.error("Missing GOOGLE_API_KEY. Add it in Streamlit App Settings → Secrets.")
     st.stop()
 
 DATA_DIR = "data"
+
+
+def format_source_label(doc: Document) -> str:
+    src = doc.metadata.get("source", "unknown")
+    page = doc.metadata.get("page")
+    if isinstance(page, int):
+        return f"{src} (page {page + 1})"
+    return src
+
+
+def format_docs(d_list) -> str:
+    formatted = []
+    for doc in d_list:
+        label = format_source_label(doc)
+        formatted.append(f"\n{doc.page_content}")
+    return "\n\n".join(formatted)
 
 
 @st.cache_resource(show_spinner="Loading NC HR policy documents...")
@@ -77,6 +92,7 @@ def build_rag_pipeline():
     qa_prompt = PromptTemplate(
         template="""You are an expert HR assistant representing the State of North Carolina.
 Answer the question below based ONLY on the provided context. If the answer cannot be found in the context, say "I cannot find the answer in the provided policy documents." Do not make up an answer.
+Include inline or end-of-answer references using the exact labels from Context. Only cite sources that appear in Context.
 
 Context:
 {context}
@@ -104,9 +120,6 @@ Standalone Search Query:""",
         google_api_key=GOOGLE_API_KEY,
     )
 
-    def format_docs(d_list):
-        return "\n\n".join(doc.page_content for doc in d_list)
-
     condense_chain = condense_prompt | llm | StrOutputParser()
     rag_chain = (
         {"context": retriever | format_docs, "question": RunnablePassthrough()}
@@ -114,10 +127,10 @@ Standalone Search Query:""",
         | llm
         | StrOutputParser()
     )
-    return condense_chain, rag_chain
+    return condense_chain, retriever, rag_chain
 
 
-condense_chain, rag_chain = build_rag_pipeline()
+condense_chain, retriever, rag_chain = build_rag_pipeline()
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -125,6 +138,10 @@ if "messages" not in st.session_state:
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg.get("sources"):
+            with st.expander("Sources"):
+                for src in msg["sources"]:
+                    st.markdown(f"- {src}")
 
 if prompt := st.chat_input("Ask about NC Leave policies, PPL, FMLA, or Holiday Pay..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
@@ -132,6 +149,7 @@ if prompt := st.chat_input("Ask about NC Leave policies, PPL, FMLA, or Holiday P
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
+        sources = []
         try:
             history_pairs = st.session_state.messages[:-1][-8:]
             if history_pairs:
@@ -145,9 +163,24 @@ if prompt := st.chat_input("Ask about NC Leave policies, PPL, FMLA, or Holiday P
             else:
                 standalone_query = prompt
 
+            retrieved_docs = retriever.invoke(standalone_query)
+            seen = set()
+            for doc in retrieved_docs:
+                label = format_source_label(doc)
+                if label not in seen:
+                    seen.add(label)
+                    sources.append(label)
+
             answer = rag_chain.invoke(standalone_query)
         except Exception as e:
             answer = f"Error querying knowledge base: {e}"
 
         st.markdown(answer)
-        st.session_state.messages.append({"role": "assistant", "content": answer})
+        if sources:
+            with st.expander("Sources"):
+                for src in sources:
+                    st.markdown(f"- {src}")
+
+        st.session_state.messages.append(
+            {"role": "assistant", "content": answer, "sources": sources}
+        )
