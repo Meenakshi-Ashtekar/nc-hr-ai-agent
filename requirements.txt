@@ -1,4 +1,4 @@
-gradio
+streamlit
 pypdf
 python-docx
 beautifulsoup4
